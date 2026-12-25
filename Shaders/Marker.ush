@@ -1,0 +1,97 @@
+// Embedded in M_Marker by Tools/generate.py. Inputs are after tonemapping.
+struct MarkerTools
+{
+    float hash(float2 p)
+    {
+        float3 q=frac(p.xyx*float3(.1031,.1030,.0973));
+        q+=dot(q,q.yzx+33.33);
+        return frac((q.x+q.y)*q.z);
+    }
+    float noise(float2 p)
+    {
+        float2 i=floor(p), f=frac(p);
+        f=f*f*(3-2*f);
+        return lerp(lerp(hash(i),hash(i+float2(1,0)),f.x),
+                    lerp(hash(i+float2(0,1)),hash(i+1),f.x),f.y);
+    }
+    float stroke(float2 p,float2 axis,float width,float fiber,float wet)
+    {
+        float2 q=float2(dot(p,axis),dot(p,float2(-axis.y,axis.x)))/width;
+        q.y+=.095*noise(q*.37)+.018*fiber;
+        float row=floor(q.y);
+        float x=frac(q.y);
+        float t=hash(float2(row,axis.x)*57);
+        float a=lerp(.055,.19,wet);
+        float body=smoothstep(.0,a,x)*(1-smoothstep(.93-a,.96,x));
+        float edge=1-smoothstep(.015,.09,abs(x-.83));
+        float streak=noise(float2(q.x*.15,q.y*16));
+        return body*(.77+.31*t+.2*streak)+edge*(.19+.22*wet);
+    }
+    float tag(float z,float customZ,float id,float refID,float bits)
+    {
+        bool match=((uint)id & (uint)bits)==((uint)refID & (uint)bits);
+        return match && id>0 && customZ>0 && abs(z-customZ)<max(.75,.001*z) ? 1:0;
+    }
+};
+MarkerTools m;
+float2 uv=GetViewportUV(Parameters);
+float2 size=View.ViewSizeAndInvSize.xy;
+float2 px=uv*size;
+float mask=1;
+if(Mode<.5 || Mode>1.5)
+{
+    float tagged=m.tag(Zin.r,CustomZ.r,Stencil.r,StencilID,Bits);
+    mask=Mode<.5?tagged:1-tagged;
+}
+if(SkipSky>.5 && Zin.r>1e6) mask=0;
+if(Debug>.5 && Debug<1.5) return mask.xxx;
+if(mask==0 || Strength<=0) return Original.rgb;
+float w=max(3,Nib*size.y/1080);
+float wet=saturate(Watercolor);
+float grain=m.hash(floor(px))-.5;
+float fiber=m.noise(float2(px.x*.088,(px.y+px.x*.19)*.74))-.5;
+float sheet=m.noise(px*.026)-.5;
+float3 paper=float3(.984,.974,.946)*(1+Paper*(.052*grain+.048*fiber+.031*sheet));
+float3 sum=Original.rgb;
+float weight=1;
+float contour=0;
+[unroll]
+for(int i=0;i<8;i++)
+{
+    float angle=i*.78539816;
+    float2 st=clamp(uv+float2(cos(angle),sin(angle))*w*(.48+.44*wet+.13*fiber)/size,.5/size,1-.5/size);
+    float z=SceneTextureLookup(ViewportUVToSceneTextureUV(st,1),1,false).r;
+    float3 c=SceneTextureLookup(ViewportUVToSceneTextureUV(st,14),14,false).rgb;
+    float3 d=c-Original.rgb;
+    float k=exp2(-dot(d,d)*lerp(27,10,wet)-abs(z-Zin.r)/max(1,Zin.r*.017));
+    if(Mode<.5 || Mode>1.5)
+    {
+        float sel=m.tag(z,SceneTextureLookup(ViewportUVToSceneTextureUV(st,13),13,false).r,
+            SceneTextureLookup(ViewportUVToSceneTextureUV(st,25),25,false).r,StencilID,Bits);
+        k*=Mode<.5?sel:1-sel;
+    }
+    sum+=c*k;
+    weight+=k;
+    contour+=(1-k)*.125;
+}
+float3 c0=saturate(sum/weight);
+float l=dot(c0,float3(.2126,.7152,.0722));
+float levels=max(3,Bands);
+float tone=floor(l*levels+.5)/levels;
+float3 target=saturate(lerp(l,tone,.77)+(c0-l)*1.14);
+float3 density=-log(max(.024,target*.965+.035));
+float a=m.stroke(px,float2(.96126,-.27564),w,fiber,wet);
+float b=m.stroke(px+37,float2(.90631,.42262),w*.83,fiber,wet);
+float h=m.stroke(px+109,float2(.34202,-.93969),w*.67,fiber,wet);
+float shadow=1-tone;
+float load=lerp(a,b,.2+.32*shadow);
+load=lerp(load,h,.31*shadow*shadow);
+load=lerp(load,1,.53*wet)+wet*.26*contour;
+float3 ink=density*max(0,load+Paper*(.069*fiber+.026*grain));
+ink+=float3(.048,.016,.0)*shadow*b;
+float3 result=paper*exp(-ink);
+if(Debug>1.5 && Debug<2.5) return c0;
+if(Debug>2.5 && Debug<3.5) return target;
+if(Debug>3.5 && Debug<4.5) return paper;
+if(Debug>4.5) return load.xxx;
+return lerp(Original.rgb,result,saturate(Strength)*mask);
